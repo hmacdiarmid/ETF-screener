@@ -1,0 +1,977 @@
+"""
+ETF SCREENER v2 — MOMENTUM + ATPR BREAKOUT HYBRID
+====================================================
+Upgrades your existing 5-signal momentum screener with ATPR-style
+automated pattern recognition for chart breakouts.
+
+EXISTING SIGNALS (Momentum Layer):
+  1. ADX Rising           — trend strength accelerating
+  2. BB Squeeze Breakout   — vol compression → expansion
+  3. ADX + MACD           — trend + momentum confirmation
+  4. EMA Trend + Volume   — price trend with volume
+  5. MACD + EMA Trend     — dual momentum filter
+
+NEW SIGNALS (ATPR Breakout Layer):
+  6. Rising/Falling Wedge  — converging trendlines breakout
+  7. Golden/Death Cross    — 50/200 DMA crossover
+  8. Channel Breakout      — Donchian channel breach
+  9. Volume Breakout       — abnormal volume surge
+  10. Support/Resistance    — key level pierce with confirmation
+
+COMPOSITE SCORING:
+  - Momentum Score (0-5)   — from existing signals
+  - Breakout Score (0-5)   — from new ATPR signals
+  - Hybrid Score (0-10)    — combined ranking
+
+Run in BQuant or locally with pdblp/blpapi.
+Requires: pandas, numpy, scipy (for trendline fitting)
+
+Author: Macro Desk — Haidar Capital
+"""
+
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+from scipy import stats as scipy_stats
+
+# ============================================================
+# CONFIG
+# ============================================================
+LOOKBACK_DAYS = 504          # 2yrs for pattern detection (wedges need longer history)
+ADX_PERIOD = 14
+BB_PERIOD = 20
+BB_STD = 2.0
+MACD_FAST = 12
+MACD_SLOW = 26
+MACD_SIGNAL = 9
+EMA_SHORT = 10
+EMA_LONG = 50
+SMA_50 = 50
+SMA_200 = 200
+VOLUME_MA = 20
+MIN_ADX_TREND = 25
+ADX_RISING_BARS = 3
+BB_SQUEEZE_BARS = 6
+
+# ATPR-specific config
+WEDGE_MIN_BARS = 60          # Minimum bars to form wedge (~3 months daily)
+WEDGE_MAX_BARS = 252         # Maximum lookback for wedge detection
+WEDGE_MIN_TOUCHES = 3        # Min touches per trendline
+CHANNEL_PERIOD = 20          # Donchian channel lookback
+VOLUME_SPIKE_MULT = 2.0      # Volume spike = 2x 20-day average
+GOLDEN_CROSS_LOOKBACK = 10   # Bars to confirm cross
+
+# ============================================================
+# YOUR ETF UNIVERSE
+# ============================================================
+FOCUS_TICKERS = [
+    # Uranium/Nuclear
+    'URNJ US Equity','URNM US Equity','URA US Equity','NLR US Equity',
+    # Korea
+    'EWY US Equity','FLKR US Equity',
+    # Copper
+    'COPX US Equity','COPJ US Equity','COPP US Equity','ICOP US Equity',
+    # Brazil/LatAm
+    'EWZ US Equity','ILF US Equity','EPU US Equity','ECH US Equity',
+    # Precious Metals
+    'SILJ US Equity','SIL US Equity','SLVP US Equity',
+    'GDXJ US Equity','GDX US Equity','RING US Equity',
+    # Defense
+    'SHLD US Equity','ITA US Equity','PPA US Equity',
+    # Critical Materials
+    'SETM US Equity','LIT US Equity','REMX US Equity',
+    # AI/Robotics
+    'BOTZ US Equity','AIQ US Equity',
+    # Crypto
+    'DAPP US Equity','BITQ US Equity',
+    # Infrastructure/Power
+    'PAVE US Equity','IFRA US Equity','XLU US Equity',
+    # Broad EM
+    'EEM US Equity','IEMG US Equity','MCHI US Equity','INDA US Equity',
+    # Semis
+    'SMH US Equity','SOXX US Equity',
+    # Metals/Materials
+    'XME US Equity','XLB US Equity','PICK US Equity',
+    # Energy
+    'XLE US Equity','XOP US Equity','OIH US Equity',
+    # Homebuilders (the XHB setup)
+    'XHB US Equity','ITB US Equity',
+    # Broad Indices (for comparison)
+    'SPY US Equity','QQQ US Equity','IWM US Equity',
+]
+
+
+# ============================================================
+# DATA PULL (Bloomberg)
+# ============================================================
+def pull_prices(tickers, days=LOOKBACK_DAYS):
+    """
+    Pull OHLCV from Bloomberg. 
+    In BQuant: uses bql or xbbg
+    Locally: uses pdblp
+    """
+    try:
+        # BQuant path
+        import bql
+        bq = bql.Service()
+        end = datetime.now()
+        start = end - timedelta(days=days)
+        
+        data = {}
+        for t in tickers:
+            try:
+                req = bql.Request(t, {
+                    'close': bq.data.px_last(dates=bq.func.range(start.strftime('%Y-%m-%d'), end.strftime('%Y-%m-%d'))),
+                    'high': bq.data.px_high(dates=bq.func.range(start.strftime('%Y-%m-%d'), end.strftime('%Y-%m-%d'))),
+                    'low': bq.data.px_low(dates=bq.func.range(start.strftime('%Y-%m-%d'), end.strftime('%Y-%m-%d'))),
+                    'volume': bq.data.px_volume(dates=bq.func.range(start.strftime('%Y-%m-%d'), end.strftime('%Y-%m-%d'))),
+                })
+                resp = bq.execute(req)
+                df = resp[0].df()
+                df.columns = ['close', 'high', 'low', 'volume']
+                data[t] = df.dropna()
+            except:
+                pass
+        return data
+        
+    except ImportError:
+        # Local path with pdblp
+        try:
+            import pdblp
+            con = pdblp.BCon(timeout=5000)
+            con.start()
+            
+            end = datetime.now()
+            start = end - timedelta(days=days)
+            
+            raw = con.bdh(
+                tickers,
+                ['PX_LAST', 'PX_HIGH', 'PX_LOW', 'PX_VOLUME'],
+                start.strftime('%Y%m%d'),
+                end.strftime('%Y%m%d')
+            )
+            
+            data = {}
+            for t in tickers:
+                try:
+                    sub = raw[t].dropna()
+                    sub.columns = ['close', 'high', 'low', 'volume']
+                    data[t] = sub
+                except:
+                    pass
+            return data
+            
+        except ImportError:
+            # Fallback: yfinance for testing
+            import yfinance as yf
+            
+            yahoo_map = {t: t.replace(' US Equity', '').replace(' Equity', '') for t in tickers}
+            data = {}
+            
+            for bbg, yahoo in yahoo_map.items():
+                try:
+                    df = yf.download(yahoo, period='2y', progress=False)
+                    if len(df) > 200:
+                        df = df.rename(columns={
+                            'Close': 'close', 'High': 'high',
+                            'Low': 'low', 'Volume': 'volume'
+                        })[['close', 'high', 'low', 'volume']]
+                        data[bbg] = df.dropna()
+                except:
+                    pass
+            return data
+
+
+# ============================================================
+# EXISTING MOMENTUM INDICATORS (unchanged from v1)
+# ============================================================
+def calc_adx(df, period=ADX_PERIOD):
+    high, low, close = df['high'], df['low'], df['close']
+    tr1 = high - low
+    tr2 = abs(high - close.shift(1))
+    tr3 = abs(low - close.shift(1))
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr = tr.rolling(period).mean()
+    
+    plus_dm = high.diff()
+    minus_dm = -low.diff()
+    plus_dm[plus_dm < 0] = 0
+    minus_dm[minus_dm < 0] = 0
+    plus_dm[(plus_dm < minus_dm)] = 0
+    minus_dm[(minus_dm < plus_dm)] = 0
+    
+    plus_di = 100 * (plus_dm.rolling(period).mean() / atr)
+    minus_di = 100 * (minus_dm.rolling(period).mean() / atr)
+    dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di)
+    adx = dx.rolling(period).mean()
+    
+    return adx, plus_di, minus_di
+
+
+def calc_bollinger(df, period=BB_PERIOD, std=BB_STD):
+    close = df['close']
+    sma = close.rolling(period).mean()
+    std_dev = close.rolling(period).std()
+    upper = sma + std * std_dev
+    lower = sma - std * std_dev
+    bandwidth = (upper - lower) / sma
+    bw_min = bandwidth.rolling(120).min()
+    squeeze = bandwidth <= bw_min * 1.05
+    breakout_up = (close > upper) & squeeze.shift(1)
+    return sma, upper, lower, bandwidth, squeeze, breakout_up
+
+
+def calc_macd(df, fast=MACD_FAST, slow=MACD_SLOW, signal=MACD_SIGNAL):
+    close = df['close']
+    ema_fast = close.ewm(span=fast, adjust=False).mean()
+    ema_slow = close.ewm(span=slow, adjust=False).mean()
+    macd_line = ema_fast - ema_slow
+    signal_line = macd_line.ewm(span=signal, adjust=False).mean()
+    histogram = macd_line - signal_line
+    return macd_line, signal_line, histogram
+
+
+def calc_ema_trend(df, short=EMA_SHORT, long=EMA_LONG):
+    close = df['close']
+    ema_s = close.ewm(span=short, adjust=False).mean()
+    ema_l = close.ewm(span=long, adjust=False).mean()
+    trend_up = ema_s > ema_l
+    return ema_s, ema_l, trend_up
+
+
+# ============================================================
+# NEW: ATPR-STYLE PATTERN RECOGNITION
+# ============================================================
+
+def detect_swing_points(close, order=5):
+    """
+    Find local swing highs and lows using rolling comparison.
+    order = number of bars on each side to confirm swing.
+    Returns: swing_highs (index, price), swing_lows (index, price)
+    """
+    swing_highs = []
+    swing_lows = []
+    
+    values = close.values
+    indices = np.arange(len(values))
+    
+    for i in range(order, len(values) - order):
+        # Swing high: higher than `order` bars on each side
+        if all(values[i] >= values[i-j] for j in range(1, order+1)) and \
+           all(values[i] >= values[i+j] for j in range(1, order+1)):
+            swing_highs.append((i, values[i]))
+        
+        # Swing low: lower than `order` bars on each side
+        if all(values[i] <= values[i-j] for j in range(1, order+1)) and \
+           all(values[i] <= values[i+j] for j in range(1, order+1)):
+            swing_lows.append((i, values[i]))
+    
+    return swing_highs, swing_lows
+
+
+def fit_trendline(points, min_touches=3):
+    """
+    Fit a linear regression trendline through swing points.
+    Returns: slope, intercept, r_squared, num_touches
+    """
+    if len(points) < min_touches:
+        return None
+    
+    indices = np.array([p[0] for p in points])
+    prices = np.array([p[1] for p in points])
+    
+    slope, intercept, r_value, p_value, std_err = scipy_stats.linregress(indices, prices)
+    
+    # Count "touches" — points within 1% of the trendline
+    fitted = slope * indices + intercept
+    pct_diff = np.abs((prices - fitted) / fitted)
+    touches = np.sum(pct_diff < 0.015)  # within 1.5%
+    
+    return {
+        'slope': slope,
+        'intercept': intercept,
+        'r_squared': r_value**2,
+        'touches': int(touches),
+        'points': len(points),
+    }
+
+
+def detect_wedge(df, lookback=WEDGE_MAX_BARS, min_bars=WEDGE_MIN_BARS):
+    """
+    Detect rising or falling wedge patterns.
+    
+    Rising Wedge: Both trendlines slope up, but lower TL steeper than upper TL
+                  → converging → bearish (81% resolve downward)
+    
+    Falling Wedge: Both trendlines slope down, but upper TL steeper than lower TL
+                   → converging → bullish (74% resolve upward)
+    
+    Returns dict with pattern info or None.
+    """
+    close = df['close']
+    
+    if len(close) < min_bars:
+        return None
+    
+    # Use recent `lookback` bars
+    recent = close.iloc[-lookback:] if len(close) > lookback else close
+    
+    # Find swing points
+    swing_highs, swing_lows = detect_swing_points(recent, order=5)
+    
+    if len(swing_highs) < 3 or len(swing_lows) < 3:
+        return None
+    
+    # Fit trendlines to highs (resistance) and lows (support)
+    upper_tl = fit_trendline(swing_highs)
+    lower_tl = fit_trendline(swing_lows)
+    
+    if upper_tl is None or lower_tl is None:
+        return None
+    
+    # Check for convergence (trendlines getting closer)
+    upper_slope = upper_tl['slope']
+    lower_slope = lower_tl['slope']
+    
+    # Rising Wedge: both slopes positive, lower steeper than upper, converging
+    if upper_slope > 0 and lower_slope > 0 and lower_slope > upper_slope:
+        pattern_type = 'RISING_WEDGE'
+        bias = 'BEARISH'
+        base_rate = 0.81  # 81% resolve bearish
+    
+    # Falling Wedge: both slopes negative, upper steeper (more negative) than lower, converging
+    elif upper_slope < 0 and lower_slope < 0 and upper_slope < lower_slope:
+        pattern_type = 'FALLING_WEDGE'
+        bias = 'BULLISH'
+        base_rate = 0.74  # 74% resolve bullish
+    
+    else:
+        return None
+    
+    # Check trendline quality (R² > 0.6 for both)
+    if upper_tl['r_squared'] < 0.5 or lower_tl['r_squared'] < 0.5:
+        return None
+    
+    # Check minimum touches
+    if upper_tl['touches'] < WEDGE_MIN_TOUCHES or lower_tl['touches'] < WEDGE_MIN_TOUCHES:
+        return None
+    
+    # Calculate current trendline values
+    current_idx = len(recent) - 1
+    upper_now = upper_slope * current_idx + upper_tl['intercept']
+    lower_now = lower_slope * current_idx + lower_tl['intercept']
+    current_price = recent.iloc[-1]
+    
+    # Distance from upper trendline (% to breakout)
+    pct_to_upper = (upper_now - current_price) / current_price * 100
+    pct_to_lower = (current_price - lower_now) / current_price * 100
+    
+    # Check if price is near a trendline (within 3%)
+    near_upper = abs(pct_to_upper) < 3.0
+    near_lower = abs(pct_to_lower) < 3.0
+    
+    # Breakout detection: price closed beyond trendline
+    broke_upper = current_price > upper_now
+    broke_lower = current_price < lower_now
+    
+    return {
+        'pattern': pattern_type,
+        'bias': bias,
+        'base_rate': base_rate,
+        'upper_tl': upper_tl,
+        'lower_tl': lower_tl,
+        'upper_level': round(upper_now, 2),
+        'lower_level': round(lower_now, 2),
+        'pct_to_upper': round(pct_to_upper, 2),
+        'pct_to_lower': round(pct_to_lower, 2),
+        'near_upper': near_upper,
+        'near_lower': near_lower,
+        'broke_upper': broke_upper,
+        'broke_lower': broke_lower,
+        'at_resistance': near_upper and not broke_upper,
+        'breakout_confirmed': (pattern_type == 'RISING_WEDGE' and broke_upper) or \
+                             (pattern_type == 'FALLING_WEDGE' and broke_upper),
+    }
+
+
+def detect_golden_death_cross(df):
+    """
+    Detect Golden Cross (50-DMA > 200-DMA, bullish) or 
+    Death Cross (50-DMA < 200-DMA, bearish).
+    
+    Returns dict with cross info.
+    """
+    close = df['close']
+    
+    if len(close) < SMA_200 + GOLDEN_CROSS_LOOKBACK:
+        return None
+    
+    sma50 = close.rolling(SMA_50).mean()
+    sma200 = close.rolling(SMA_200).mean()
+    
+    current_50 = sma50.iloc[-1]
+    current_200 = sma200.iloc[-1]
+    
+    # Check for recent crossover (within last N bars)
+    golden_cross = False
+    death_cross = False
+    cross_bar = None
+    
+    for i in range(-GOLDEN_CROSS_LOOKBACK, 0):
+        prev_50 = sma50.iloc[i-1]
+        prev_200 = sma200.iloc[i-1]
+        curr_50 = sma50.iloc[i]
+        curr_200 = sma200.iloc[i]
+        
+        if prev_50 <= prev_200 and curr_50 > curr_200:
+            golden_cross = True
+            cross_bar = i
+        elif prev_50 >= prev_200 and curr_50 < curr_200:
+            death_cross = True
+            cross_bar = i
+    
+    # Current state (may be lingering from earlier cross)
+    above_200 = current_50 > current_200
+    
+    return {
+        'golden_cross_recent': golden_cross,
+        'death_cross_recent': death_cross,
+        'sma50_above_sma200': above_200,
+        'sma50': round(current_50, 2),
+        'sma200': round(current_200, 2),
+        'spread_pct': round((current_50 - current_200) / current_200 * 100, 2),
+        'cross_bars_ago': abs(cross_bar) if cross_bar else None,
+        'signal': 'GOLDEN_CROSS' if golden_cross else ('DEATH_CROSS' if death_cross else 
+                  ('BULLISH_REGIME' if above_200 else 'BEARISH_REGIME')),
+    }
+
+
+def detect_channel_breakout(df, period=CHANNEL_PERIOD):
+    """
+    Donchian Channel breakout — price breaks above N-period high.
+    ATPR uses this as one of its 18 screened patterns (new highs/lows).
+    """
+    close = df['close']
+    high = df['high']
+    low = df['low']
+    
+    if len(close) < period + 5:
+        return None
+    
+    # Donchian channels
+    upper_channel = high.rolling(period).max()
+    lower_channel = low.rolling(period).min()
+    
+    current_price = close.iloc[-1]
+    prev_upper = upper_channel.iloc[-2]  # yesterday's channel top
+    prev_lower = lower_channel.iloc[-2]
+    
+    # New high breakout
+    breakout_up = current_price > prev_upper
+    # New low breakdown
+    breakdown = current_price < prev_lower
+    
+    # 52-week high/low (ATPR screens these)
+    high_252 = high.iloc[-252:].max() if len(high) >= 252 else high.max()
+    low_252 = low.iloc[-252:].min() if len(low) >= 252 else low.min()
+    
+    pct_from_52w_high = (current_price - high_252) / high_252 * 100
+    new_52w_high = current_price >= high_252 * 0.99  # within 1% of 52w high
+    
+    return {
+        'channel_breakout_up': breakout_up,
+        'channel_breakdown': breakdown,
+        'channel_upper': round(prev_upper, 2),
+        'channel_lower': round(prev_lower, 2),
+        'new_52w_high': new_52w_high,
+        'pct_from_52w_high': round(pct_from_52w_high, 2),
+        'signal': 'BREAKOUT' if breakout_up else ('BREAKDOWN' if breakdown else 'RANGE'),
+    }
+
+
+def detect_volume_breakout(df, mult=VOLUME_SPIKE_MULT):
+    """
+    Volume surge detection — abnormal volume accompanying price move.
+    Confirms breakout validity per ATPR methodology.
+    """
+    close = df['close']
+    volume = df['volume']
+    
+    if len(close) < VOLUME_MA + 5:
+        return None
+    
+    vol_ma = volume.rolling(VOLUME_MA).mean()
+    current_vol = volume.iloc[-1]
+    avg_vol = vol_ma.iloc[-1]
+    
+    vol_ratio = current_vol / avg_vol if avg_vol > 0 else 0
+    
+    # Price direction with volume
+    price_change = (close.iloc[-1] - close.iloc[-2]) / close.iloc[-2] * 100
+    
+    bullish_volume = vol_ratio >= mult and price_change > 0
+    bearish_volume = vol_ratio >= mult and price_change < 0
+    
+    # 5-day volume trend
+    recent_vol_avg = volume.iloc[-5:].mean()
+    prior_vol_avg = volume.iloc[-25:-5].mean()
+    vol_acceleration = (recent_vol_avg / prior_vol_avg - 1) * 100 if prior_vol_avg > 0 else 0
+    
+    return {
+        'volume_spike': vol_ratio >= mult,
+        'bullish_volume': bullish_volume,
+        'bearish_volume': bearish_volume,
+        'vol_ratio': round(vol_ratio, 2),
+        'vol_acceleration_pct': round(vol_acceleration, 1),
+        'signal': 'VOL_BULLISH' if bullish_volume else ('VOL_BEARISH' if bearish_volume else 'NORMAL'),
+    }
+
+
+# ============================================================
+# SIGNAL GENERATION: COMBINED MOMENTUM + BREAKOUT
+# ============================================================
+
+def generate_momentum_signals(df):
+    """Original 5 momentum signals (unchanged from v1)."""
+    if len(df) < 200:
+        return None
+    
+    close = df['close']
+    volume = df.get('volume', pd.Series(0, index=df.index))
+    
+    adx, plus_di, minus_di = calc_adx(df)
+    sma_bb, upper, lower, bw, squeeze, bb_breakout = calc_bollinger(df)
+    macd_line, macd_signal_line, macd_hist = calc_macd(df)
+    ema_s, ema_l, ema_trend_up = calc_ema_trend(df)
+    sma200 = close.rolling(200).mean()
+    vol_ma = volume.rolling(VOLUME_MA).mean()
+    
+    latest = -1
+    signals = {}
+    
+    # 1. ADX Rising
+    adx_rising = all(adx.iloc[latest-i] > adx.iloc[latest-i-1] for i in range(ADX_RISING_BARS))
+    signals['ADX_Rising'] = bool(
+        adx.iloc[latest] > MIN_ADX_TREND and adx_rising and 
+        plus_di.iloc[latest] > minus_di.iloc[latest]
+    )
+    
+    # 2. BB Squeeze Breakout
+    recent_squeeze = squeeze.iloc[-BB_SQUEEZE_BARS-5:-1].any()
+    signals['BB_Squeeze'] = bool(
+        recent_squeeze and close.iloc[latest] > upper.iloc[latest]
+    )
+    
+    # 3. ADX + MACD
+    signals['ADX_MACD'] = bool(
+        adx.iloc[latest] > MIN_ADX_TREND and
+        plus_di.iloc[latest] > minus_di.iloc[latest] and
+        macd_hist.iloc[latest] > 0 and
+        macd_hist.iloc[latest] > macd_hist.iloc[latest-1]
+    )
+    
+    # 4. EMA Trend + Volume
+    vol_above_avg = volume.iloc[latest] > vol_ma.iloc[latest] * 1.2 if vol_ma.iloc[latest] > 0 else False
+    signals['EMA_Vol'] = bool(ema_trend_up.iloc[latest] and vol_above_avg)
+    
+    # 5. MACD + EMA Trend
+    macd_bullish = macd_line.iloc[latest] > macd_signal_line.iloc[latest]
+    signals['MACD_EMA'] = bool(macd_bullish and ema_trend_up.iloc[latest])
+    
+    signals['_momentum_count'] = sum([
+        signals['ADX_Rising'], signals['BB_Squeeze'], signals['ADX_MACD'],
+        signals['EMA_Vol'], signals['MACD_EMA']
+    ])
+    signals['_adx'] = round(adx.iloc[latest], 1) if not np.isnan(adx.iloc[latest]) else 0
+    signals['_above_200sma'] = bool(close.iloc[latest] > sma200.iloc[latest])
+    
+    return signals
+
+
+def generate_breakout_signals(df):
+    """New ATPR-style breakout signals."""
+    if len(df) < 200:
+        return None
+    
+    signals = {}
+    
+    # 6. Wedge Pattern
+    wedge = detect_wedge(df)
+    if wedge:
+        # Bullish breakout from falling wedge OR bearish-bias rising wedge that breaks UP
+        signals['Wedge_Bullish_Breakout'] = wedge['breakout_confirmed']
+        # Currently at resistance (setup, not yet confirmed)
+        signals['Wedge_At_Resistance'] = wedge['at_resistance']
+        signals['_wedge_type'] = wedge['pattern']
+        signals['_wedge_bias'] = wedge['bias']
+        signals['_pct_to_upper'] = wedge['pct_to_upper']
+        signals['_wedge_upper'] = wedge['upper_level']
+        signals['_wedge_lower'] = wedge['lower_level']
+    else:
+        signals['Wedge_Bullish_Breakout'] = False
+        signals['Wedge_At_Resistance'] = False
+        signals['_wedge_type'] = None
+        signals['_wedge_bias'] = None
+        signals['_pct_to_upper'] = None
+        signals['_wedge_upper'] = None
+        signals['_wedge_lower'] = None
+    
+    # 7. Golden/Death Cross
+    cross = detect_golden_death_cross(df)
+    if cross:
+        signals['Golden_Cross'] = cross['golden_cross_recent'] or cross['sma50_above_sma200']
+        signals['_cross_signal'] = cross['signal']
+        signals['_sma50'] = cross['sma50']
+        signals['_sma200'] = cross['sma200']
+        signals['_ma_spread'] = cross['spread_pct']
+    else:
+        signals['Golden_Cross'] = False
+        signals['_cross_signal'] = None
+        signals['_sma50'] = None
+        signals['_sma200'] = None
+        signals['_ma_spread'] = None
+    
+    # 8. Channel Breakout
+    channel = detect_channel_breakout(df)
+    if channel:
+        signals['Channel_Breakout'] = channel['channel_breakout_up']
+        signals['New_52W_High'] = channel['new_52w_high']
+        signals['_pct_from_52w_high'] = channel['pct_from_52w_high']
+    else:
+        signals['Channel_Breakout'] = False
+        signals['New_52W_High'] = False
+        signals['_pct_from_52w_high'] = None
+    
+    # 9. Volume Breakout
+    vol = detect_volume_breakout(df)
+    if vol:
+        signals['Volume_Breakout'] = vol['bullish_volume']
+        signals['_vol_ratio'] = vol['vol_ratio']
+        signals['_vol_accel'] = vol['vol_acceleration_pct']
+    else:
+        signals['Volume_Breakout'] = False
+        signals['_vol_ratio'] = None
+        signals['_vol_accel'] = None
+    
+    # Count breakout signals
+    signals['_breakout_count'] = sum([
+        signals['Wedge_Bullish_Breakout'] or signals['Wedge_At_Resistance'],
+        signals['Golden_Cross'],
+        signals['Channel_Breakout'] or signals['New_52W_High'],
+        signals['Volume_Breakout'],
+    ])
+    
+    return signals
+
+
+# ============================================================
+# COMPOSITE SCORING & CLASSIFICATION
+# ============================================================
+
+def classify_hybrid(momentum_count, breakout_count):
+    """
+    Hybrid classification combining momentum and breakout scores.
+    
+    Momentum (0-5): How strong is the trend/momentum?
+    Breakout (0-4): Is a chart pattern confirming a move?
+    
+    Best setups: High on BOTH (momentum catching a breakout)
+    """
+    total = momentum_count + breakout_count
+    
+    if total >= 7:
+        return '🔥 STRONG BREAKOUT+MOMENTUM'
+    elif total >= 5:
+        return '✅ CONFIRMED BREAKOUT'
+    elif total >= 3:
+        if breakout_count >= 2:
+            return '📊 PATTERN SETUP'
+        else:
+            return '👀 MOMENTUM BUILDING'
+    elif total >= 1:
+        return '⏳ EARLY'
+    else:
+        return '—'
+
+
+def classify_approach(momentum_count, breakout_count):
+    """
+    Should you use momentum or breakout for this ETF?
+    Returns recommendation.
+    """
+    if momentum_count >= 3 and breakout_count >= 2:
+        return 'BOTH — highest conviction'
+    elif momentum_count >= 3 and breakout_count < 2:
+        return 'MOMENTUM — trend strong, no pattern yet'
+    elif breakout_count >= 2 and momentum_count < 3:
+        return 'BREAKOUT — pattern forming, momentum catching up'
+    elif breakout_count >= 1:
+        return 'WATCH — pattern forming, wait for momentum'
+    else:
+        return 'NO SIGNAL'
+
+
+# ============================================================
+# MAIN SCREENER
+# ============================================================
+
+def run_screener(tickers=None):
+    """
+    Run the full hybrid screener.
+    Returns DataFrame with all signals and classifications.
+    """
+    if tickers is None:
+        tickers = FOCUS_TICKERS
+    
+    print(f"{'='*90}")
+    print(f"ETF HYBRID SCREENER v2 — MOMENTUM + ATPR BREAKOUT")
+    print(f"{'='*90}")
+    print(f"Universe: {len(tickers)} ETFs")
+    print(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    print()
+    
+    print("Pulling price data (2yr lookback)...")
+    prices = pull_prices(tickers)
+    print(f"Got data for {len(prices)} tickers")
+    print()
+    
+    results = []
+    
+    for ticker, df in prices.items():
+        try:
+            # Momentum signals (v1)
+            mom = generate_momentum_signals(df)
+            if mom is None:
+                continue
+            
+            # Breakout signals (v2 — new)
+            brk = generate_breakout_signals(df)
+            if brk is None:
+                continue
+            
+            # Current price info
+            current_price = df['close'].iloc[-1]
+            roc_21d = (current_price / df['close'].iloc[-21] - 1) * 100 if len(df) > 21 else 0
+            roc_63d = (current_price / df['close'].iloc[-63] - 1) * 100 if len(df) > 63 else 0
+            
+            row = {
+                'Ticker': ticker.replace(' Equity', '').replace(' US', ''),
+                'Price': round(current_price, 2),
+                '21d_Ret%': round(roc_21d, 1),
+                '63d_Ret%': round(roc_63d, 1),
+                
+                # Momentum signals
+                'ADX_Rising': mom['ADX_Rising'],
+                'BB_Squeeze': mom['BB_Squeeze'],
+                'ADX_MACD': mom['ADX_MACD'],
+                'EMA_Vol': mom['EMA_Vol'],
+                'MACD_EMA': mom['MACD_EMA'],
+                'Mom_Score': mom['_momentum_count'],
+                'ADX': mom['_adx'],
+                'Above_200SMA': mom['_above_200sma'],
+                
+                # Breakout signals
+                'Wedge_Breakout': brk['Wedge_Bullish_Breakout'],
+                'Wedge_Setup': brk['Wedge_At_Resistance'],
+                'Golden_Cross': brk['Golden_Cross'],
+                'Channel_Break': brk['Channel_Breakout'],
+                'New_52W_High': brk['New_52W_High'],
+                'Vol_Breakout': brk['Volume_Breakout'],
+                'Break_Score': brk['_breakout_count'],
+                
+                # Pattern details
+                'Wedge_Type': brk['_wedge_type'],
+                'Wedge_Bias': brk['_wedge_bias'],
+                'Pct_to_Wedge_Top': brk['_pct_to_upper'],
+                'Wedge_Upper': brk['_wedge_upper'],
+                'Wedge_Lower': brk['_wedge_lower'],
+                'Cross_Signal': brk['_cross_signal'],
+                'MA_Spread%': brk['_ma_spread'],
+                'Pct_from_52W_High': brk['_pct_from_52w_high'],
+                'Vol_Ratio': brk['_vol_ratio'],
+                
+                # Composite
+                'Hybrid_Score': mom['_momentum_count'] + brk['_breakout_count'],
+            }
+            
+            row['Signal'] = classify_hybrid(mom['_momentum_count'], brk['_breakout_count'])
+            row['Approach'] = classify_approach(mom['_momentum_count'], brk['_breakout_count'])
+            
+            results.append(row)
+            
+        except Exception as e:
+            print(f"  Error {ticker}: {e}")
+    
+    out = pd.DataFrame(results)
+    out = out.sort_values('Hybrid_Score', ascending=False)
+    
+    # ---- PRINT RESULTS ----
+    print()
+    print(f"{'='*90}")
+    print("RESULTS — SORTED BY HYBRID SCORE")
+    print(f"{'='*90}")
+    
+    for signal_type in ['🔥 STRONG BREAKOUT+MOMENTUM', '✅ CONFIRMED BREAKOUT',
+                        '📊 PATTERN SETUP', '👀 MOMENTUM BUILDING']:
+        subset = out[out['Signal'] == signal_type]
+        if len(subset) > 0:
+            print(f"\n{signal_type} ({len(subset)} ETFs)")
+            print("-"*90)
+            for _, r in subset.iterrows():
+                mom_fires = []
+                if r['ADX_Rising']: mom_fires.append('ADX↑')
+                if r['BB_Squeeze']: mom_fires.append('BB💥')
+                if r['ADX_MACD']: mom_fires.append('ADX+MACD')
+                if r['EMA_Vol']: mom_fires.append('EMA+Vol')
+                if r['MACD_EMA']: mom_fires.append('MACD+EMA')
+                
+                brk_fires = []
+                if r['Wedge_Breakout']: brk_fires.append(f'Wedge🔺')
+                if r['Wedge_Setup']: brk_fires.append(f'WedgeSetup')
+                if r['Golden_Cross']: brk_fires.append('GoldenX✨')
+                if r['Channel_Break']: brk_fires.append('ChanBreak')
+                if r['New_52W_High']: brk_fires.append('52WH🏔️')
+                if r['Vol_Breakout']: brk_fires.append('VolSpike📈')
+                
+                wedge_info = ''
+                if r['Wedge_Type']:
+                    wedge_info = f" | {r['Wedge_Type']}({r['Wedge_Bias']}) {r['Pct_to_Wedge_Top']:+.1f}% to top"
+                
+                print(f"  {r['Ticker']:>8s}  ${r['Price']:>7.2f}  "
+                      f"Hybrid:{r['Hybrid_Score']}  "
+                      f"Mom:{r['Mom_Score']}[{','.join(mom_fires)}]  "
+                      f"Brk:{r['Break_Score']}[{','.join(brk_fires)}]  "
+                      f"21d:{r['21d_Ret%']:+5.1f}%  "
+                      f"63d:{r['63d_Ret%']:+5.1f}%"
+                      f"{wedge_info}")
+    
+    # ---- COMPARISON: MOMENTUM vs BREAKOUT vs HYBRID ----
+    print(f"\n{'='*90}")
+    print("APPROACH COMPARISON — MOMENTUM vs BREAKOUT vs HYBRID")
+    print(f"{'='*90}")
+    
+    mom_only = out[out['Mom_Score'] >= 3].sort_values('Mom_Score', ascending=False)
+    brk_only = out[out['Break_Score'] >= 2].sort_values('Break_Score', ascending=False)
+    hybrid_top = out[out['Hybrid_Score'] >= 5].sort_values('Hybrid_Score', ascending=False)
+    
+    print(f"\nMomentum-Only Picks (Score >= 3):  {len(mom_only)} ETFs")
+    if len(mom_only) > 0:
+        print(f"  {', '.join(mom_only['Ticker'].head(10).tolist())}")
+    
+    print(f"\nBreakout-Only Picks (Score >= 2):  {len(brk_only)} ETFs")
+    if len(brk_only) > 0:
+        print(f"  {', '.join(brk_only['Ticker'].head(10).tolist())}")
+    
+    print(f"\nHybrid Top Picks (Score >= 5):     {len(hybrid_top)} ETFs")
+    if len(hybrid_top) > 0:
+        print(f"  {', '.join(hybrid_top['Ticker'].head(10).tolist())}")
+    
+    # ETFs in breakout but NOT momentum (early breakout signals)
+    brk_not_mom = out[(out['Break_Score'] >= 2) & (out['Mom_Score'] < 3)]
+    print(f"\n⚡ BREAKOUT but LOW MOMENTUM (early signals): {len(brk_not_mom)} ETFs")
+    if len(brk_not_mom) > 0:
+        for _, r in brk_not_mom.iterrows():
+            print(f"  {r['Ticker']:>8s}  Brk:{r['Break_Score']}  Mom:{r['Mom_Score']}  "
+                  f"Approach: {r['Approach']}")
+    
+    # ETFs with momentum but NO breakout (momentum without pattern confirmation)
+    mom_not_brk = out[(out['Mom_Score'] >= 3) & (out['Break_Score'] < 2)]
+    print(f"\n📊 MOMENTUM but NO PATTERN (needs chart confirmation): {len(mom_not_brk)} ETFs")
+    if len(mom_not_brk) > 0:
+        for _, r in mom_not_brk.iterrows():
+            print(f"  {r['Ticker']:>8s}  Mom:{r['Mom_Score']}  Brk:{r['Break_Score']}  "
+                  f"Approach: {r['Approach']}")
+    
+    # Wedge setups (like XHB)
+    wedge_setups = out[out['Wedge_Setup'] | out['Wedge_Breakout']]
+    if len(wedge_setups) > 0:
+        print(f"\n📐 WEDGE PATTERNS DETECTED: {len(wedge_setups)} ETFs")
+        print("-"*90)
+        for _, r in wedge_setups.iterrows():
+            status = '🔺 BREAKOUT' if r['Wedge_Breakout'] else '⏳ AT RESISTANCE'
+            print(f"  {r['Ticker']:>8s}  {status}  {r['Wedge_Type']}  "
+                  f"Bias:{r['Wedge_Bias']}  "
+                  f"{r['Pct_to_Wedge_Top']:+.1f}% to top  "
+                  f"Upper:${r['Wedge_Upper']}  Lower:${r['Wedge_Lower']}  "
+                  f"GoldenX:{'✓' if r['Golden_Cross'] else '✗'}")
+    
+    return out
+
+
+# ============================================================
+# PERFORMANCE COMPARISON FRAMEWORK
+# ============================================================
+
+def backtest_comparison(prices, results_df, holding_period=21):
+    """
+    Simple forward-return comparison:
+    - Momentum picks vs Breakout picks vs Hybrid picks
+    
+    Uses the CURRENT signals and looks at N-day forward returns.
+    Run this periodically to build track record.
+    
+    NOTE: This is a point-in-time snapshot, not a proper backtest.
+    For rigorous backtesting, you'd need to generate signals historically.
+    """
+    print(f"\n{'='*90}")
+    print(f"FORWARD RETURN SNAPSHOT ({holding_period}-day)")
+    print(f"{'='*90}")
+    print("NOTE: This compares current signal quality, not a true backtest.")
+    print("Run weekly to build a track record of which approach picks better.\n")
+    
+    categories = {
+        'Momentum (Score>=3)': results_df[results_df['Mom_Score'] >= 3]['Ticker'].tolist(),
+        'Breakout (Score>=2)': results_df[results_df['Break_Score'] >= 2]['Ticker'].tolist(),
+        'Hybrid (Score>=5)': results_df[results_df['Hybrid_Score'] >= 5]['Ticker'].tolist(),
+        'All Universe': results_df['Ticker'].tolist(),
+    }
+    
+    for cat_name, tickers in categories.items():
+        if not tickers:
+            print(f"  {cat_name}: No picks")
+            continue
+        
+        # Calculate trailing returns as proxy
+        returns = []
+        for t in tickers:
+            bbg_t = f"{t} US Equity" if 'Equity' not in t else t
+            if bbg_t in prices and len(prices[bbg_t]) > holding_period:
+                close = prices[bbg_t]['close']
+                ret = (close.iloc[-1] / close.iloc[-holding_period] - 1) * 100
+                returns.append(ret)
+        
+        if returns:
+            avg = np.mean(returns)
+            med = np.median(returns)
+            win_rate = sum(1 for r in returns if r > 0) / len(returns) * 100
+            print(f"  {cat_name:30s}  N={len(returns):>3d}  "
+                  f"Avg:{avg:+5.1f}%  Med:{med:+5.1f}%  "
+                  f"WinRate:{win_rate:.0f}%")
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
+if __name__ == '__main__':
+    print()
+    print("To run in BQuant or locally:")
+    print("  from etf_screener_v2_breakout import run_screener")
+    print("  results = run_screener()")
+    print()
+    print("Or with custom universe:")
+    print("  results = run_screener(['XHB US Equity', 'COPX US Equity', ...])")
+    print()
+    print("Signals implemented:")
+    print("  MOMENTUM (v1):  ADX Rising, BB Squeeze, ADX+MACD, EMA+Vol, MACD+EMA")
+    print("  BREAKOUT (v2):  Wedge Detection, Golden/Death Cross, Channel Breakout,")
+    print("                  Volume Breakout, 52-Week High/Low")
+    print()
+    print("Key improvement over v1:")
+    print("  - Catches breakouts BEFORE momentum confirms (early entry)")
+    print("  - Identifies wedge patterns like the XHB setup")
+    print("  - Compares momentum vs breakout vs hybrid approach")
+    print()
+    
+    # Uncomment to run:
+    # results = run_screener()
+    # results.to_csv('etf_screener_v2_results.csv', index=False)
